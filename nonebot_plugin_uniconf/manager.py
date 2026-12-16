@@ -657,7 +657,7 @@ class UniConfigManager(Generic[T]):
             config_dir (Path): 配置目录路径
         """
         config_file = config_dir / "config.toml"
-        config_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(config_dir.mkdir, parents=True, exist_ok=True)
         if not config_file.exists() or not config_file.is_file():
             if (config_instance := self._config_instances.get(plugin_name)) is None:
                 config_instance = self._config_classes[plugin_name]()
