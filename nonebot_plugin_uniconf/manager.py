@@ -181,9 +181,10 @@ class BaseDataManager(ABC, Generic[T]):
         """安全获取配置，等待配置加载完成"""
         if not self._task:
             self._init()
-        assert self._task
-        if not self._task.done():
-            await self._task
+        task = self._task
+        assert task
+        # 等待方被取消时不要连带取消共享的初始化任务
+        await asyncio.shield(task)
         return self.config
 
     async def refresh_config(self):
@@ -198,7 +199,12 @@ class BaseDataManager(ABC, Generic[T]):
         MRO 找到第一条 ``config`` 注解，并只解析它。
         """
         for base in cls.__mro__:
-            annotations = _raw_annotations(base)
+            try:
+                annotations = _raw_annotations(base)
+            except Exception as e:
+                # 无关注解在读取阶段炸掉时跳过这个类，别拖累 config 推导
+                logger.debug(f"skip annotations of {base.__qualname__}: {e}")
+                continue
             if "config" not in annotations:
                 continue
             hint = _resolve_config_annotation(base, annotations["config"])
@@ -234,8 +240,15 @@ class BaseDataManager(ABC, Generic[T]):
 
             # 创建配置加载任务
             self._task = asyncio.create_task(init())
+            self._task.add_done_callback(self._on_init_task_done)
 
             self._inited = True
+
+    def _on_init_task_done(self, task: Task) -> None:
+        """初始化任务失败或被取消时复位，允许重新初始化"""
+        if task.cancelled() or task.exception() is not None:
+            self._inited = False
+            self._task = None
 
 
 class EnvfulConfigManager(BaseDataManager[T], Generic[T]):
@@ -346,40 +359,60 @@ class UniConfigManager(Generic[T]):
         owner_name = owner_name or _try_get_caller_plugin().name
         logger.debug(f"`{owner_name}` add config `{config_class.__name__}`")
         config_dir = get_config_dir(owner_name)
-        async with self._lock[owner_name]:
-            if owner_name in self._config_classes:
-                raise ValueError(
-                    f"`{owner_name}` has already registered a config class"
+        registered = False
+        try:
+            async with self._lock[owner_name]:
+                if owner_name in self._config_classes:
+                    raise ValueError(
+                        f"`{owner_name}` has already registered a config class"
+                    )
+                self._config_classes[owner_name] = config_class
+                # 同一个类被多个 owner 注册时保留最早的条目，避免回滚互相覆盖
+                self._config_classes_id_to_config.setdefault(
+                    id(config_class), (owner_name, config_class)
                 )
-            self._config_classes[owner_name] = config_class
-            self._config_classes_id_to_config[id(config_class)] = (
-                owner_name,
-                config_class,
-            )
-            try:
+                registered = True
                 await self._init_config_or_nothing(owner_name, config_dir)
-            except BaseException:
-                # 初始化被取消或失败时回滚注册，否则重试会撞上重复注册检查
-                self._config_classes.pop(owner_name, None)
-                self._config_classes_id_to_config.pop(id(config_class), None)
-                raise
-        if init_now:
-            self._config_instances[owner_name] = await self.get_config(owner_name)
-            await self.save_config(owner_name)
 
-        if watch:
-            callbacks: list[CALLBACK_TYPE] = [
-                self._config_reload_callback,
-                *((on_reload,) if on_reload else ()),
-            ]
-            await self._add_watch_path(
-                owner_name,
-                config_dir / "config.toml",
-                lambda change: Path(change[1]).name == "config.toml",
-                *callbacks,
-            )
-        if on_reload:
-            await on_reload(owner_name, config_dir / "config.toml")
+            if init_now:
+                self._config_instances[owner_name] = await self.get_config(owner_name)
+                await self.save_config(owner_name)
+
+            if watch:
+                callbacks: list[CALLBACK_TYPE] = [
+                    self._config_reload_callback,
+                    *((on_reload,) if on_reload else ()),
+                ]
+                await self._add_watch_path(
+                    owner_name,
+                    config_dir / "config.toml",
+                    lambda change: Path(change[1]).name == "config.toml",
+                    *callbacks,
+                )
+            if on_reload:
+                await on_reload(owner_name, config_dir / "config.toml")
+        except BaseException:
+            if registered:
+                self._rollback_registration(owner_name, config_class)
+            raise
+
+    def _rollback_registration(
+        self, owner_name: str, config_class: type[T]
+    ) -> None:
+        """撤销一次没有完成的注册，让调用方可以重试"""
+        if self._config_classes.get(owner_name) is config_class:
+            self._config_classes.pop(owner_name, None)
+        class_id = id(config_class)
+        if self._config_classes_id_to_config.get(class_id) == (
+            owner_name,
+            config_class,
+        ):
+            self._config_classes_id_to_config.pop(class_id, None)
+        # 初始化过程中可能已经缓存了实例，重试时不能复用旧对象
+        self._config_instances.pop(owner_name, None)
+        self._watch_entries[:] = [
+            entry for entry in self._watch_entries if entry.plugin_name != owner_name
+        ]
 
     async def get_plugin_files(self, owner_name: str | None = None) -> set[Path]:
         """
@@ -687,11 +720,15 @@ class UniConfigManager(Generic[T]):
             T: 配置实例
         """
         config_dir = get_config_dir(plugin_name)
-        await self._init_config_or_nothing(plugin_name, config_dir)
-        async with aiofiles.open(config_dir / "config.toml", encoding="utf-8") as f:
-            async with self._lock[plugin_name]:
+        async with self._lock[plugin_name]:
+            await self._init_config_or_nothing(plugin_name, config_dir)
+            async with aiofiles.open(
+                config_dir / "config.toml", encoding="utf-8"
+            ) as f:
                 config = tomli.loads(await f.read())
-                config_class = self._config_classes[plugin_name].model_validate(config)
+                config_class = self._config_classes[plugin_name].model_validate(
+                    config
+                )
                 self._config_instances[plugin_name] = config_class
         return config_class
 

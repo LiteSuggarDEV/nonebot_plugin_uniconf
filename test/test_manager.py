@@ -241,3 +241,69 @@ async def test_add_config_rolls_back_on_cancel(app: App, monkeypatch):
         await uni_manager.add_config(TestConfig, owner_name=owner_name)
 
     assert not uni_manager.has_config_class(owner_name)
+
+
+@pytest.mark.asyncio
+async def test_add_config_rolls_back_on_late_failure(app: App, monkeypatch):
+    """注册后的后续步骤失败时也要回滚，允许重试"""
+    require("nonebot_plugin_localstore")
+    from nonebot_plugin_localstore import get_config_dir
+
+    from nonebot_plugin_uniconf import UniConfigManager
+
+    owner_name = "test_plugin_late_failure"
+    conf_dir = get_config_dir(owner_name)
+    shutil.rmtree(conf_dir, ignore_errors=True)
+    os.mkdir(conf_dir)
+
+    UniConfigManager._instance = None
+    uni_manager = UniConfigManager()
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(uni_manager, "save_config", boom)
+    with pytest.raises(RuntimeError):
+        await uni_manager.add_config(TestConfig, owner_name=owner_name)
+
+    assert not uni_manager.has_config_class(owner_name)
+    assert owner_name not in uni_manager.get_config_instances()
+
+    monkeypatch.delattr(uni_manager, "save_config")
+    await uni_manager.add_config(TestConfig, owner_name=owner_name)
+    assert uni_manager.has_config_class(owner_name)
+
+
+@pytest.mark.asyncio
+async def test_failed_registration_keeps_other_owner_mapping(app: App, monkeypatch):
+    """同一个配置类被多个 owner 注册时，失败回滚不应删掉别人的映射"""
+    require("nonebot_plugin_localstore")
+    from nonebot_plugin_localstore import get_config_dir
+
+    from nonebot_plugin_uniconf import UniConfigManager
+
+    owner_ok = "test_plugin_shared_ok"
+    owner_bad = "test_plugin_shared_bad"
+    for owner in (owner_ok, owner_bad):
+        conf_dir = get_config_dir(owner)
+        shutil.rmtree(conf_dir, ignore_errors=True)
+        os.mkdir(conf_dir)
+
+    UniConfigManager._instance = None
+    uni_manager = UniConfigManager()
+    await uni_manager.add_config(TestConfig, owner_name=owner_ok, watch=False)
+
+    original = uni_manager._init_config_or_nothing
+
+    async def selective(plugin_name, config_dir):
+        if plugin_name == owner_bad:
+            raise RuntimeError("boom")
+        await original(plugin_name, config_dir)
+
+    monkeypatch.setattr(uni_manager, "_init_config_or_nothing", selective)
+
+    with pytest.raises(RuntimeError):
+        await uni_manager.add_config(TestConfig, owner_name=owner_bad, watch=False)
+
+    assert not uni_manager.has_config_class(owner_bad)
+    assert isinstance(await uni_manager.get_config_by_class(TestConfig), TestConfig)
