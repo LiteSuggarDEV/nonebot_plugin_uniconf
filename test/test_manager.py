@@ -125,7 +125,7 @@ async def test_explicit_config_class_skips_instance_annotations(app: App):
         # 只设置 config_class，不声明 config 注解；
         # 这条解析不了的无关注解也不应被求值
         config_class = TestConfig
-        broken: "DefinitelyNotDefined"  # noqa: F821
+        broken: "DefinitelyNotDefined"  # type: ignore  # noqa: F821
         _owner_name = owner_name
 
     UniConfigManager._instance = None
@@ -177,7 +177,7 @@ async def test_unrelated_base_annotations_do_not_break_inference(app: App):
     os.mkdir(conf_dir)
 
     class BrokenMixin:
-        broken: "DefinitelyNotDefined"  # noqa: F821
+        broken: "DefinitelyNotDefined"  # type: ignore  # noqa: F821
 
     class DeclaresConfig:
         config: TestConfig
