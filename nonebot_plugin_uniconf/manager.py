@@ -84,8 +84,6 @@ class BaseDataManager(ABC, Generic[T]):
     __lateinit__: bool = (
         False  # 适用于DataManager需要暴露的情况使用，那么此时需要使用safe_get_config.
     )
-    _ns_global: dict[str, Any] | None = None
-    _ns_local: dict[str, Any] | None = None
 
     def __new__(cls, *args, **kwargs):
         """实现单例模式，确保每个配置类只有一个实例"""
@@ -93,8 +91,6 @@ class BaseDataManager(ABC, Generic[T]):
             cls._instance = super().__new__(cls)
             cls._owner_name = cls._owner_name or _try_get_caller_plugin().name
             cls.__init_classvars__()
-            cls._ns_global = cls._ns_global or globals()
-            cls._ns_local = cls._ns_local or locals()
             if not cls.__lateinit__:
                 cls._instance._init()
         return cls._instance
@@ -179,13 +175,13 @@ class BaseDataManager(ABC, Generic[T]):
             await self.__apost_init__()
 
         if not self._inited:
-            # 使用 get_type_hints 获取实际类型，正确处理前向引用
-            hints: dict[str, Any] = get_type_hints(
-                self, globalns=self._ns_global, localns=self._ns_local
-            )
-
             # 如果 config_class 尚未设置，则从类型注解中推导
             if not getattr(self, "config_class", None):
+                # 注解声明在类上，实例自身没有 __annotations__。
+                # 传类对象而非实例：Python 3.15 起 get_type_hints(实例) 会直接
+                # 抛 TypeError，并且类对象还能让每个基类使用各自模块的命名空间，
+                # 前向引用因此可以正常解析。
+                hints: dict[str, Any] = get_type_hints(type(self))
                 if "config" in hints:
                     # 子类只声明了 config 注解，将其类型用作 config_class
                     self.config_class = hints["config"]

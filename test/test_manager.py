@@ -106,3 +106,56 @@ async def test_integration_full_config_lifecycle(app: App):
     # 验证重载后的值
     assert reloaded_config.option1 == "updated_value"
     assert reloaded_config.option2 == 123
+
+
+@pytest.mark.asyncio
+async def test_explicit_config_class_skips_instance_annotations(app: App):
+    """显式声明 config_class 时不应再读取实例注解(Python 3.15 回归)"""
+    require("nonebot_plugin_localstore")
+    from nonebot_plugin_localstore import get_config_dir
+
+    from nonebot_plugin_uniconf import BaseDataManager, UniConfigManager
+
+    owner_name = "test_plugin_explicit"
+    conf_dir = get_config_dir(owner_name)
+    shutil.rmtree(conf_dir, ignore_errors=True)
+    os.mkdir(conf_dir)
+
+    class ExplicitDataManager(BaseDataManager[TestConfig]):
+        # 只设置 config_class，不声明 config 注解
+        config_class = TestConfig
+        _owner_name = owner_name
+
+    UniConfigManager._instance = None
+    ExplicitDataManager._instance = None
+
+    manager = ExplicitDataManager()
+    config = await manager.safe_get_config()
+    assert isinstance(config, TestConfig)
+    assert config.option2 == 42
+
+
+@pytest.mark.asyncio
+async def test_forward_ref_config_annotation(app: App):
+    """config 使用前向引用字符串时仍能从类注解推导 config_class"""
+    require("nonebot_plugin_localstore")
+    from nonebot_plugin_localstore import get_config_dir
+
+    from nonebot_plugin_uniconf import BaseDataManager, UniConfigManager
+
+    owner_name = "test_plugin_forward_ref"
+    conf_dir = get_config_dir(owner_name)
+    shutil.rmtree(conf_dir, ignore_errors=True)
+    os.mkdir(conf_dir)
+
+    class ForwardRefDataManager(BaseDataManager):
+        config: "TestConfig"
+        _owner_name = owner_name
+
+    UniConfigManager._instance = None
+    ForwardRefDataManager._instance = None
+
+    manager = ForwardRefDataManager()
+    config = await manager.safe_get_config()
+    assert isinstance(config, TestConfig)
+    assert config.enabled is True
