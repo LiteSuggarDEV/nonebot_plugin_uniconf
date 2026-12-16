@@ -191,3 +191,53 @@ async def test_unrelated_base_annotations_do_not_break_inference(app: App):
     manager = MixedDataManager()
     config = await manager.safe_get_config()
     assert isinstance(config, TestConfig)
+
+
+@pytest.mark.asyncio
+async def test_forward_ref_object_config_annotation(app: App):
+    """config 直接使用 ForwardRef 对象时也应能解析"""
+    from typing import ForwardRef
+
+    require("nonebot_plugin_localstore")
+    from nonebot_plugin_localstore import get_config_dir
+
+    from nonebot_plugin_uniconf import BaseDataManager, UniConfigManager
+
+    owner_name = "test_plugin_forward_ref_object"
+    conf_dir = get_config_dir(owner_name)
+    shutil.rmtree(conf_dir, ignore_errors=True)
+    os.mkdir(conf_dir)
+
+    class ForwardRefObjectManager(BaseDataManager):
+        config: ForwardRef("TestConfig")  # type: ignore
+        _owner_name = owner_name
+
+    UniConfigManager._instance = None
+    ForwardRefObjectManager._instance = None
+
+    manager = ForwardRefObjectManager()
+    config = await manager.safe_get_config()
+    assert isinstance(config, TestConfig)
+
+
+@pytest.mark.asyncio
+async def test_add_config_rolls_back_on_cancel(app: App, monkeypatch):
+    """初始化被取消时应回滚注册，允许之后重试"""
+    import asyncio
+
+    require("nonebot_plugin_localstore")
+    from nonebot_plugin_uniconf import UniConfigManager
+
+    owner_name = "test_plugin_cancel_rollback"
+    UniConfigManager._instance = None
+    uni_manager = UniConfigManager()
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(uni_manager, "_init_config_or_nothing", cancelled)
+
+    with pytest.raises(asyncio.CancelledError):
+        await uni_manager.add_config(TestConfig, owner_name=owner_name)
+
+    assert not uni_manager.has_config_class(owner_name)

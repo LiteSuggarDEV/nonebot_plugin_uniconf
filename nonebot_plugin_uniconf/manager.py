@@ -1,6 +1,6 @@
 import asyncio
 import copy
-import inspect
+import importlib
 import os
 import pickle
 import re
@@ -55,6 +55,20 @@ def replace_env_vars(
     return data_copy
 
 
+def _raw_annotations(cls: type) -> dict[str, Any]:
+    """读取类自身的注解，且不求值。
+
+    Python 3.14 起注解默认延迟求值，``inspect.get_annotations`` 会直接求值，
+    一个无关的悬空注解就能在读取阶段抛错；这里用 FORWARDREF 格式只取原始形式。
+    """
+    if sys.version_info >= (3, 14):
+        annotationlib = importlib.import_module("annotationlib")
+        return annotationlib.get_annotations(
+            cls, format=annotationlib.Format.FORWARDREF
+        )
+    return cls.__dict__.get("__annotations__", {})  # noqa: RUF063
+
+
 def _resolve_config_annotation(owner: type, annotation: Any) -> Any:
     """只解析 ``config`` 这一条注解，命名空间取自声明它的类。
 
@@ -62,8 +76,6 @@ def _resolve_config_annotation(owner: type, annotation: Any) -> Any:
     一个无法解析的前向引用就会让初始化失败，因此这里用一个临时类只求值目标
     注解。
     """
-    if not isinstance(annotation, str):
-        return annotation
     module = sys.modules.get(owner.__module__)
     probe = type(
         "_ConfigAnnotationProbe",
@@ -186,7 +198,7 @@ class BaseDataManager(ABC, Generic[T]):
         MRO 找到第一条 ``config`` 注解，并只解析它。
         """
         for base in cls.__mro__:
-            annotations = inspect.get_annotations(base)
+            annotations = _raw_annotations(base)
             if "config" not in annotations:
                 continue
             hint = _resolve_config_annotation(base, annotations["config"])
@@ -344,7 +356,13 @@ class UniConfigManager(Generic[T]):
                 owner_name,
                 config_class,
             )
-            await self._init_config_or_nothing(owner_name, config_dir)
+            try:
+                await self._init_config_or_nothing(owner_name, config_dir)
+            except BaseException:
+                # 初始化被取消或失败时回滚注册，否则重试会撞上重复注册检查
+                self._config_classes.pop(owner_name, None)
+                self._config_classes_id_to_config.pop(id(config_class), None)
+                raise
         if init_now:
             self._config_instances[owner_name] = await self.get_config(owner_name)
             await self.save_config(owner_name)
