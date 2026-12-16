@@ -1,6 +1,9 @@
 import os
 import shutil
+import sys
+import textwrap
 
+import nonebot
 import pytest
 from nonebot import require
 from nonebug import App  # type:ignore
@@ -307,3 +310,62 @@ async def test_failed_registration_keeps_other_owner_mapping(app: App, monkeypat
 
     assert not uni_manager.has_config_class(owner_bad)
     assert isinstance(await uni_manager.get_config_by_class(TestConfig), TestConfig)
+
+
+@pytest.mark.asyncio
+async def test_owner_inferred_from_caller_plugin(app: App, tmp_path, monkeypatch):
+    """不传 owner_name 时，owner 应为调用方插件而不是 uniconf 自身"""
+    require("nonebot_plugin_localstore")
+    from nonebot_plugin_localstore import get_config_dir
+
+    module_name = "uniconf_infer_probe"
+    package = tmp_path / module_name
+    package.mkdir()
+    package.joinpath("__init__.py").write_text(
+        textwrap.dedent(
+            """
+            from nonebot import require
+
+            require("nonebot_plugin_localstore")
+
+            from pydantic import BaseModel
+
+            from nonebot_plugin_uniconf import BaseDataManager, UniConfigManager
+
+
+            class ProbeConfig(BaseModel):
+                value: int = 1
+
+
+            class ProbeManager(BaseDataManager[ProbeConfig]):
+                __lateinit__ = True
+                config: ProbeConfig
+
+
+            manager = ProbeManager()
+            uni_manager = UniConfigManager()
+
+
+            async def register(config_class, **kwargs):
+                return await uni_manager.add_config(config_class, **kwargs)
+            """
+        )
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    shutil.rmtree(get_config_dir(module_name), ignore_errors=True)
+
+    plugin = nonebot.load_plugin(module_name)
+    assert plugin is not None
+    module = sys.modules[module_name]
+
+    assert module.manager.owner_name == plugin.name
+    assert module.manager.owner_name != "nonebot_plugin_uniconf"
+
+    class ExtraConfig(BaseModel):
+        value: int = 2
+
+    await module.register(ExtraConfig, watch=False)
+    assert module.uni_manager.has_config_class(plugin.name)
+    assert not module.uni_manager.has_config_class("nonebot_plugin_uniconf")
+
+    shutil.rmtree(get_config_dir(plugin.name), ignore_errors=True)
