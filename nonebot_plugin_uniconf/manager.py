@@ -1,8 +1,10 @@
 import asyncio
 import copy
+import inspect
 import os
 import pickle
 import re
+import sys
 from abc import ABC
 from asyncio import Lock, Task
 from collections import defaultdict
@@ -51,6 +53,28 @@ def replace_env_vars(
                 data_copy = re.sub(pattern, replacer, data_copy)
                 break  # 替换后跳出循环，避免重复替换
     return data_copy
+
+
+def _resolve_config_annotation(owner: type, annotation: Any) -> Any:
+    """只解析 ``config`` 这一条注解，命名空间取自声明它的类。
+
+    对整个类调用 ``get_type_hints`` 会连带求值 MRO 上的所有注解，无关基类里
+    一个无法解析的前向引用就会让初始化失败，因此这里用一个临时类只求值目标
+    注解。
+    """
+    if not isinstance(annotation, str):
+        return annotation
+    module = sys.modules.get(owner.__module__)
+    probe = type(
+        "_ConfigAnnotationProbe",
+        (),
+        {"__annotations__": {"value": annotation}},
+    )
+    return get_type_hints(
+        probe,
+        globalns=vars(module) if module else {},
+        localns=dict(vars(owner)),
+    )["value"]
 
 
 @dataclass(frozen=True)
@@ -153,6 +177,23 @@ class BaseDataManager(ABC, Generic[T]):
     async def refresh_config(self):
         self.config = await UniConfigManager().get_config(self._owner_name)
 
+    @classmethod
+    def _infer_config_class(cls) -> type[T]:
+        """从 MRO 上的 ``config`` 注解推导配置类。
+
+        注解声明在类上，实例自身没有 ``__annotations__``，所以不能用实例去
+        调用 ``get_type_hints``（Python 3.15 起会直接抛 TypeError）。这里按
+        MRO 找到第一条 ``config`` 注解，并只解析它。
+        """
+        for base in cls.__mro__:
+            annotations = inspect.get_annotations(base)
+            if "config" not in annotations:
+                continue
+            hint = _resolve_config_annotation(base, annotations["config"])
+            if isinstance(hint, type):
+                return hint
+        raise AttributeError("`config_class` and type of config is not defined")
+
     def _init(self):
         async def callback(owner_name: str, path: Path):
             """
@@ -177,19 +218,7 @@ class BaseDataManager(ABC, Generic[T]):
         if not self._inited:
             # 如果 config_class 尚未设置，则从类型注解中推导
             if not getattr(self, "config_class", None):
-                # 注解声明在类上，实例自身没有 __annotations__。
-                # 传类对象而非实例：Python 3.15 起 get_type_hints(实例) 会直接
-                # 抛 TypeError，并且类对象还能让每个基类使用各自模块的命名空间，
-                # 前向引用因此可以正常解析。
-                hints: dict[str, Any] = get_type_hints(type(self))
-                if "config" in hints:
-                    # 子类只声明了 config 注解，将其类型用作 config_class
-                    self.config_class = hints["config"]
-                else:
-                    # 注解没有声明，抛出错误
-                    raise AttributeError(
-                        "`config_class` and type of config is not defined"
-                    )
+                self.config_class = self._infer_config_class()
 
             # 创建配置加载任务
             self._task = asyncio.create_task(init())

@@ -122,8 +122,10 @@ async def test_explicit_config_class_skips_instance_annotations(app: App):
     os.mkdir(conf_dir)
 
     class ExplicitDataManager(BaseDataManager[TestConfig]):
-        # 只设置 config_class，不声明 config 注解
+        # 只设置 config_class，不声明 config 注解；
+        # 这条解析不了的无关注解也不应被求值
         config_class = TestConfig
+        broken: "DefinitelyNotDefined"  # noqa: F821
         _owner_name = owner_name
 
     UniConfigManager._instance = None
@@ -159,3 +161,33 @@ async def test_forward_ref_config_annotation(app: App):
     config = await manager.safe_get_config()
     assert isinstance(config, TestConfig)
     assert config.enabled is True
+
+
+@pytest.mark.asyncio
+async def test_unrelated_base_annotations_do_not_break_inference(app: App):
+    """推导 config 时不应求值其它基类上无法解析的注解"""
+    require("nonebot_plugin_localstore")
+    from nonebot_plugin_localstore import get_config_dir
+
+    from nonebot_plugin_uniconf import BaseDataManager, UniConfigManager
+
+    owner_name = "test_plugin_broken_base"
+    conf_dir = get_config_dir(owner_name)
+    shutil.rmtree(conf_dir, ignore_errors=True)
+    os.mkdir(conf_dir)
+
+    class BrokenMixin:
+        broken: "DefinitelyNotDefined"  # noqa: F821
+
+    class DeclaresConfig:
+        config: TestConfig
+
+    class MixedDataManager(BrokenMixin, DeclaresConfig, BaseDataManager[TestConfig]):
+        _owner_name = owner_name
+
+    UniConfigManager._instance = None
+    MixedDataManager._instance = None
+
+    manager = MixedDataManager()
+    config = await manager.safe_get_config()
+    assert isinstance(config, TestConfig)
