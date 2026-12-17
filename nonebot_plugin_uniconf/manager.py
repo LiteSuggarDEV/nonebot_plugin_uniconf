@@ -35,21 +35,26 @@ def _get_caller_plugin() -> Plugin:
     uniconf 本身。
     """
     frame = inspect.currentframe()
-    if frame is None:
-        raise RuntimeError("Cannot detect caller plugin")
+    try:
+        while frame := frame.f_back:
+            # 有些执行帧（如 exec/eval 生成）的 globals 里没有 __name__，跳过即可
+            module_name = frame.f_globals.get("__name__")
+            if not isinstance(module_name, str):
+                continue
+            if module_name.split(".", maxsplit=1)[0] in _SKIPPED_MODULE_ROOTS:
+                continue
 
-    while frame := frame.f_back:
-        module_name = frame.f_globals.get("__name__")
-        if module_name is None:
-            raise RuntimeError("Cannot detect caller plugin")
-        if module_name.split(".", maxsplit=1)[0] in _SKIPPED_MODULE_ROOTS:
-            continue
+            # nonebot 的实现会沿父模块名逐级向上找，子模块调用同样能命中
+            plugin = get_plugin_by_module_name(module_name)
+            if plugin is not None and plugin.id_ not in _SKIPPED_MODULE_ROOTS:
+                return plugin
+    finally:
+        del frame
 
-        plugin = get_plugin_by_module_name(module_name)
-        if plugin is not None and plugin.id_ not in _SKIPPED_MODULE_ROOTS:
-            return plugin
-
-    raise RuntimeError("Cannot detect caller plugin")
+    raise RuntimeError(
+        "Cannot detect caller plugin; pass `owner_name` explicitly, "
+        "e.g. when calling from a detached task"
+    )
 
 
 def replace_env_vars(
@@ -150,11 +155,21 @@ class BaseDataManager(ABC, Generic[T]):
     def __new__(cls, *args, **kwargs):
         """实现单例模式，确保每个配置类只有一个实例"""
         if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._owner_name = cls._owner_name or _get_caller_plugin().name
-            cls.__init_classvars__()
-            if not cls.__lateinit__:
-                cls._instance._init()
+            explicit_owner = cls._owner_name
+            # 先完成 owner 推断再落单例，推断失败时不会留下半初始化的实例
+            owner_name = explicit_owner or _get_caller_plugin().name
+            instance = super().__new__(cls)
+            cls._owner_name = owner_name
+            cls._instance = instance
+            try:
+                cls.__init_classvars__()
+                if not cls.__lateinit__:
+                    instance._init()
+            except BaseException:
+                if cls._instance is instance:
+                    cls._instance = None
+                cls._owner_name = explicit_owner
+                raise
         return cls._instance
 
     @classmethod

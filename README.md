@@ -46,6 +46,9 @@ nb plugin install nonebot-plugin-uniconf
 pip install nonebot-plugin-uniconf
 ```
 
+> [!NOTE]
+> 0.1.4 及更早版本在省略 `owner_name` 时会把 owner 误判为 `nonebot_plugin_uniconf`，配置与额外文件因此存在 uniconf 的配置目录下。升级后 owner 会正确解析为调用方插件，这类旧数据不会自动迁移：请在升级前把 `<localstore 配置目录>/nonebot_plugin_uniconf/` 下的 `config.toml` 及额外文件复制到对应插件的配置目录（`<localstore 配置目录>/<插件名>/`）。
+
 ## 快速开始
 
 ### 1. 定义配置类

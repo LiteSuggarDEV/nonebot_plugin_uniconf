@@ -369,3 +369,21 @@ async def test_owner_inferred_from_caller_plugin(app: App, tmp_path, monkeypatch
     assert not module.uni_manager.has_config_class("nonebot_plugin_uniconf")
 
     shutil.rmtree(get_config_dir(plugin.name), ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_failed_owner_inference_does_not_poison_singleton(app: App):
+    """推断失败时不应留下半初始化的单例，再次构造仍会重新推断"""
+    from nonebot_plugin_uniconf import BaseDataManager
+
+    class UnnamedManager(BaseDataManager[TestConfig]):
+        __lateinit__ = True
+        config: TestConfig
+
+    UnnamedManager._instance = None
+
+    with pytest.raises(RuntimeError):
+        UnnamedManager()
+
+    assert UnnamedManager._instance is None
+    assert UnnamedManager._owner_name is None
