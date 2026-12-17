@@ -36,18 +36,20 @@ def _get_caller_plugin() -> Plugin:
     """
     frame = inspect.currentframe()
     try:
-        while frame := frame.f_back:
+        frame = frame.f_back if frame is not None else None
+        while frame is not None:
             # 有些执行帧（如 exec/eval 生成）的 globals 里没有 __name__，跳过即可
             module_name = frame.f_globals.get("__name__")
-            if not isinstance(module_name, str):
-                continue
-            if module_name.split(".", maxsplit=1)[0] in _SKIPPED_MODULE_ROOTS:
-                continue
-
-            # nonebot 的实现会沿父模块名逐级向上找，子模块调用同样能命中
-            plugin = get_plugin_by_module_name(module_name)
-            if plugin is not None and plugin.id_ not in _SKIPPED_MODULE_ROOTS:
-                return plugin
+            if (
+                isinstance(module_name, str)
+                and module_name.split(".", maxsplit=1)[0]
+                not in _SKIPPED_MODULE_ROOTS
+            ):
+                # nonebot 的实现会沿父模块名逐级向上找，子模块调用同样能命中
+                plugin = get_plugin_by_module_name(module_name)
+                if plugin is not None and plugin.id_ not in _SKIPPED_MODULE_ROOTS:
+                    return plugin
+            frame = frame.f_back
     finally:
         del frame
 
