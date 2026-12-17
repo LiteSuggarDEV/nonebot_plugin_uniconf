@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import importlib
+import inspect
 import os
 import pickle
 import re
@@ -18,12 +19,44 @@ import tomli
 import tomli_w
 import watchfiles
 from nonebot import logger
-from nonebot_plugin_localstore import (  # type: ignore
-    _try_get_caller_plugin,
-    get_config_dir,
-)
+from nonebot.plugin import Plugin, get_plugin_by_module_name
+from nonebot_plugin_localstore import get_config_dir  # type: ignore
 
 from .types import BMODEL_T, CALLBACK_TYPE, FILTER_TYPE, T
+
+_SKIPPED_MODULE_ROOTS = {"nonebot_plugin_localstore", __name__.split(".", maxsplit=1)[0]}
+
+
+def _get_caller_plugin() -> Plugin:
+    """推断调用方插件，跳过 uniconf 与 localstore 自身的栈帧。
+
+    localstore 的 ``_try_get_caller_plugin`` 只跳过它自己的模块，直接复用会让
+    manager.py 所在的 ``nonebot_plugin_uniconf`` 先被认成调用方，owner 永远是
+    uniconf 本身。
+    """
+    frame = inspect.currentframe()
+    try:
+        frame = frame.f_back if frame is not None else None
+        while frame is not None:
+            # 有些执行帧（如 exec/eval 生成）的 globals 里没有 __name__，跳过即可
+            module_name = frame.f_globals.get("__name__")
+            if (
+                isinstance(module_name, str)
+                and module_name.split(".", maxsplit=1)[0]
+                not in _SKIPPED_MODULE_ROOTS
+            ):
+                # nonebot 的实现会沿父模块名逐级向上找，子模块调用同样能命中
+                plugin = get_plugin_by_module_name(module_name)
+                if plugin is not None and plugin.id_ not in _SKIPPED_MODULE_ROOTS:
+                    return plugin
+            frame = frame.f_back
+    finally:
+        del frame
+
+    raise RuntimeError(
+        "Cannot detect caller plugin; pass `owner_name` explicitly, "
+        "e.g. when calling from a detached task"
+    )
 
 
 def replace_env_vars(
@@ -124,11 +157,21 @@ class BaseDataManager(ABC, Generic[T]):
     def __new__(cls, *args, **kwargs):
         """实现单例模式，确保每个配置类只有一个实例"""
         if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._owner_name = cls._owner_name or _try_get_caller_plugin().name
-            cls.__init_classvars__()
-            if not cls.__lateinit__:
-                cls._instance._init()
+            explicit_owner = cls._owner_name
+            # 先完成 owner 推断再落单例，推断失败时不会留下半初始化的实例
+            owner_name = explicit_owner or _get_caller_plugin().name
+            instance = super().__new__(cls)
+            cls._owner_name = owner_name
+            cls._instance = instance
+            try:
+                cls.__init_classvars__()
+                if not cls.__lateinit__:
+                    instance._init()
+            except BaseException:
+                if cls._instance is instance:
+                    cls._instance = None
+                cls._owner_name = explicit_owner
+                raise
         return cls._instance
 
     @classmethod
@@ -356,7 +399,7 @@ class UniConfigManager(Generic[T]):
             owner_name (str | None, optional): 拥有者名称. 默认为None
             on_reload (CALLBACK_TYPE | None, optional): 重载回调函数. 默认为None
         """
-        owner_name = owner_name or _try_get_caller_plugin().name
+        owner_name = owner_name or _get_caller_plugin().name
         logger.debug(f"`{owner_name}` add config `{config_class.__name__}`")
         config_dir = get_config_dir(owner_name)
         registered = False
@@ -427,7 +470,7 @@ class UniConfigManager(Generic[T]):
         Raises:
             KeyError: 插件未注册文件
         """
-        owner_name = owner_name or _try_get_caller_plugin().name
+        owner_name = owner_name or _get_caller_plugin().name
         return self._config_other_files[owner_name]
 
     async def get_cached_file_by_path(
@@ -446,7 +489,7 @@ class UniConfigManager(Generic[T]):
         Raises:
             KeyError: 文件未注册或缓存未命中
         """
-        owner_name = owner_name or _try_get_caller_plugin().name
+        owner_name = owner_name or _get_caller_plugin().name
         data_path = get_config_dir(owner_name) / path
         return self._config_file_cache[str(data_path)]
 
@@ -462,7 +505,7 @@ class UniConfigManager(Generic[T]):
             watch (bool, optional): 是否监控文件变更. 默认为True
             owner_name (str | None, optional): 拥有者名称. 默认为None
         """
-        owner_name = owner_name or _try_get_caller_plugin().name
+        owner_name = owner_name or _get_caller_plugin().name
         config_dir = get_config_dir(owner_name)
         file_path = (config_dir / name).resolve()
         logger.info(f"`{owner_name}` added a file named `{name}`")
@@ -500,7 +543,7 @@ class UniConfigManager(Generic[T]):
             watch (bool, optional): 是否监控目录变更. 默认为True
             owner_name (str | None, optional): 拥有者名称. 默认为None
         """
-        owner_name = owner_name or _try_get_caller_plugin().name
+        owner_name = owner_name or _get_caller_plugin().name
         config_dir = get_config_dir(owner_name)
         target_path = config_dir / name
         logger.debug(f"`{owner_name}` added a directory: `{name}`")
@@ -570,7 +613,7 @@ class UniConfigManager(Generic[T]):
         Returns:
             T: 配置实例
         """
-        plugin_name = plugin_name or _try_get_caller_plugin().name
+        plugin_name = plugin_name or _get_caller_plugin().name
         return self._config_instances.get(
             plugin_name
         ) or await self._get_config_by_file(plugin_name)
@@ -585,7 +628,7 @@ class UniConfigManager(Generic[T]):
         Returns:
             type[T]: 配置类
         """
-        return self._config_classes[plugin_name or (_try_get_caller_plugin().name)]
+        return self._config_classes[plugin_name or (_get_caller_plugin().name)]
 
     async def reload_config(self, owner_name: str | None = None):
         """
@@ -594,7 +637,7 @@ class UniConfigManager(Generic[T]):
         Args:
             owner_name (str | None, optional): 拥有者名称. 默认为None
         """
-        owner_name = owner_name or _try_get_caller_plugin().name
+        owner_name = owner_name or _get_caller_plugin().name
         await self._get_config_by_file(owner_name)
 
     async def loads_config(self, instance: T, owner_name: str | None = None):
@@ -605,7 +648,7 @@ class UniConfigManager(Generic[T]):
             instance (T): 配置实例
             owner_name (str | None, optional): 拥有者名称. 默认为None
         """
-        owner_name = owner_name or _try_get_caller_plugin().name
+        owner_name = owner_name or _get_caller_plugin().name
         async with self._lock[owner_name]:
             self._config_instances[owner_name] = instance
 
@@ -616,7 +659,7 @@ class UniConfigManager(Generic[T]):
         Args:
             owner_name (str | None, optional): 拥有者名称. 默认为None
         """
-        owner_name = owner_name or _try_get_caller_plugin().name
+        owner_name = owner_name or _get_caller_plugin().name
         config_dir = get_config_dir(owner_name)
         async with self._lock[owner_name]:
             async with aiofiles.open(
